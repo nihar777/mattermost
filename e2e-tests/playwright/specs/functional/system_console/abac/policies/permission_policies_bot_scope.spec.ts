@@ -26,8 +26,8 @@ import {
 } from '../support';
 import {ensureABACEnabled, waitForPolicy} from '../file_access/helpers';
 
-const ABAC_UPLOAD_DENIED = 'api.file.upload_file.abac_denied.app_error';
-const ABAC_DOWNLOAD_DENIED = 'api.file.get_file.abac_denied.app_error';
+const ABAC_UPLOAD_DENIED = 'api.context.permissions.app_error';
+const ABAC_DOWNLOAD_DENIED = 'api.context.permissions.app_error';
 const DOWNLOAD_ACTION = 'download_file_attachment';
 
 type ApiResult = {status: number; errorId?: string};

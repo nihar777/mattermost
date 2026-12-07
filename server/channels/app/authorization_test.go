@@ -4469,6 +4469,56 @@ func TestAccessEvaluation(t *testing.T) {
 		require.Equal(t, model.ChannelAdminRoleId, captured.Subject.RoleForScope(model.AccessControlSubjectScopeChannel))
 	})
 
+	t.Run("resolves channel role onto middleware subject when absent", func(t *testing.T) {
+		mockACS := withMockACS(t)
+		var captured model.AccessRequest
+		mockACS.On("AccessEvaluation", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			captured = args.Get(1).(model.AccessRequest)
+		}).Return(model.AccessDecision{Decision: true}, (*model.AppError)(nil)).Once()
+
+		rctx := th.Context.WithSession(userSession).WithSubject(userSubject)
+		decision, err := th.App.AccessEvaluation(rctx, model.AccessRequest{
+			Resource: model.Resource{ID: th.BasicChannel.Id},
+			Action:   model.PermissionAddReaction.Id,
+		})
+		require.NoError(t, err)
+		require.True(t, decision.Decision)
+		require.Equal(t, model.ChannelAdminRoleId, captured.Subject.RoleForScope(model.AccessControlSubjectScopeChannel))
+	})
+
+	t.Run("channel role lookup error fails closed", func(t *testing.T) {
+		mockACS := withMockACS(t)
+		mockStore := &mocks.Store{}
+		mockChannelStore := mocks.ChannelStore{}
+		mockChannelStore.On("Get", th.BasicChannel.Id, true).Return(th.BasicChannel, nil)
+		mockChannelStore.On("GetAllChannelMembersForUser", mock.Anything, th.BasicUser.Id, true, true).Return(map[string]string{
+			th.BasicChannel.Id: model.ChannelUserRoleId,
+		}, nil)
+		mockChannelStore.On("GetChannelMemberRoles", mock.Anything, th.BasicUser.Id, []string{th.BasicChannel.Id}, true).Return(nil, fmt.Errorf("channel member roles db down"))
+		mockStore.On("Channel").Return(&mockChannelStore)
+
+		mockRoleStore := mocks.RoleStore{}
+		mockRoleStore.On("GetByNames", []string{model.ChannelUserRoleId}).Return([]*model.Role{{
+			Name:        model.ChannelUserRoleId,
+			Permissions: []string{model.PermissionAddReaction.Id},
+		}}, nil)
+		mockStore.On("Role").Return(&mockRoleStore)
+
+		origStore := th.App.Srv().Store()
+		th.App.Srv().SetStore(mockStore)
+		t.Cleanup(func() { th.App.Srv().SetStore(origStore) })
+
+		rctx := th.Context.WithSession(userSession).WithSubject(userSubject)
+		decision, err := th.App.AccessEvaluation(rctx, model.AccessRequest{
+			Resource: model.Resource{ID: th.BasicChannel.Id},
+			Action:   model.PermissionAddReaction.Id,
+		})
+		require.Error(t, err)
+		require.False(t, decision.Decision)
+		require.True(t, decision.IsError())
+		mockACS.AssertNotCalled(t, "AccessEvaluation", mock.Anything, mock.Anything)
+	})
+
 	t.Run("ABAC unavailable denies when core policy exists and falls back to RBAC when none exists", func(t *testing.T) {
 		originalACS := th.App.Srv().ch.AccessControl
 		th.App.Srv().ch.AccessControl = nil

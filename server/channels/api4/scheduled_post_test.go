@@ -445,7 +445,6 @@ func TestScheduledPostUploadFileAttachmentABACEnforcement(t *testing.T) {
 
 	mainHelper.Parallel(t)
 	th := setupUploadFileAttachmentABAC(t)
-	th.App.Srv().SetLicense(model.NewTestLicenseSKU(model.LicenseShortSkuProfessional))
 
 	newScheduledPost := func(fileIDs ...string) *model.ScheduledPost {
 		return &model.ScheduledPost{

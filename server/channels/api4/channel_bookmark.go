@@ -16,7 +16,7 @@ import (
 // bookmark in bookmarks when the requesting session is denied the download_file_attachment
 // action for channelID. All bookmarks are assumed to belong to the same channel, so a single
 // permission evaluation covers the whole set. nil entries are passed through unchanged.
-func stripBookmarkFileInfoIfDenied(c *Context, channelID string, bookmarks []*model.ChannelBookmarkWithFileInfo) []*model.ChannelBookmarkWithFileInfo {
+func stripBookmarkFileInfoIfDenied(c *Context, channel *model.Channel, bookmarks []*model.ChannelBookmarkWithFileInfo) []*model.ChannelBookmarkWithFileInfo {
 	hasFileInfo := slices.ContainsFunc(bookmarks, func(bookmark *model.ChannelBookmarkWithFileInfo) bool {
 		return bookmark != nil && bookmark.FileInfo != nil
 	})
@@ -24,8 +24,24 @@ func stripBookmarkFileInfoIfDenied(c *Context, channelID string, bookmarks []*mo
 		return bookmarks
 	}
 
-	if c.App.HasPermissionToChannelAction(c.AppContext, c.AppContext.Session().UserId, c.AppContext.Session().Roles, channelID, model.AccessControlPolicyActionDownloadFileAttachment) {
+	req := model.AccessRequest{
+		Resource: model.Resource{
+			Type: model.AccessControlPolicyTypeChannel,
+			ID:   channel.Id,
+		},
+		Action: model.PermissionReadChannelContent.Id,
+	}
+	decision, err := c.App.AccessEvaluation(c.AppContext, req)
+	if err == nil && decision.Decision {
 		return bookmarks
+	}
+	if err == nil && channel.Type == model.ChannelTypeOpen && !*c.App.Config().ComplianceSettings.Enable {
+		if rbacAllowed, _ := c.App.SessionHasPermissionToChannelRBACOnly(c.AppContext, *c.AppContext.Session(), channel.Id, model.PermissionReadChannelContent); !rbacAllowed {
+			req.Action = model.PermissionReadPublicChannel.Id
+			if pubDecision, pubErr := c.App.AccessEvaluation(c.AppContext, req); pubErr == nil && pubDecision.Decision {
+				return bookmarks
+			}
+		}
 	}
 
 	stripped := make([]*model.ChannelBookmarkWithFileInfo, len(bookmarks))
@@ -145,7 +161,7 @@ func createChannelBookmark(c *Context, w http.ResponseWriter, r *http.Request) {
 	auditRec.AddEventObjectType("channelBookmarkWithFileInfo")
 	c.LogAudit("display_name=" + newChannelBookmark.DisplayName)
 
-	responseBookmarks := stripBookmarkFileInfoIfDenied(c, c.Params.ChannelId, []*model.ChannelBookmarkWithFileInfo{newChannelBookmark})
+	responseBookmarks := stripBookmarkFileInfoIfDenied(c, channel, []*model.ChannelBookmarkWithFileInfo{newChannelBookmark})
 
 	w.WriteHeader(http.StatusCreated)
 	if err := json.NewEncoder(w).Encode(responseBookmarks[0]); err != nil {
@@ -260,7 +276,7 @@ func updateChannelBookmark(c *Context, w http.ResponseWriter, r *http.Request) {
 	auditRec.AddEventObjectType("updateChannelBookmarkResponse")
 	c.LogAudit("")
 
-	strippedResponse := stripBookmarkFileInfoIfDenied(c, c.Params.ChannelId, []*model.ChannelBookmarkWithFileInfo{
+	strippedResponse := stripBookmarkFileInfoIfDenied(c, channel, []*model.ChannelBookmarkWithFileInfo{
 		updateChannelBookmarkResponse.Updated,
 		updateChannelBookmarkResponse.Deleted,
 	})
@@ -372,7 +388,7 @@ func updateChannelBookmarkSortOrder(c *Context, w http.ResponseWriter, r *http.R
 
 	// The response lists every bookmark in the channel, not just the one moved.
 	if sessionCanReadChannel(c, c.Params.ChannelId) {
-		bookmarks = stripBookmarkFileInfoIfDenied(c, c.Params.ChannelId, bookmarks)
+		bookmarks = stripBookmarkFileInfoIfDenied(c, channel, bookmarks)
 	} else {
 		bookmarks = []*model.ChannelBookmarkWithFileInfo{}
 	}
@@ -477,7 +493,7 @@ func deleteChannelBookmark(c *Context, w http.ResponseWriter, r *http.Request) {
 	auditRec.AddEventResultState(bookmark)
 	c.LogAudit("bookmark=" + bookmark.DisplayName)
 
-	strippedBookmarks := stripBookmarkFileInfoIfDenied(c, c.Params.ChannelId, []*model.ChannelBookmarkWithFileInfo{bookmark})
+	strippedBookmarks := stripBookmarkFileInfoIfDenied(c, channel, []*model.ChannelBookmarkWithFileInfo{bookmark})
 
 	if err := json.NewEncoder(w).Encode(strippedBookmarks[0]); err != nil {
 		c.Logger.Warn("Error while writing response", mlog.Err(err))
@@ -520,7 +536,7 @@ func listChannelBookmarksForChannel(c *Context, w http.ResponseWriter, r *http.R
 		model.AddEventParameterToAuditRec(auditRec, "non_channel_member_access", true)
 	}
 
-	bookmarks = stripBookmarkFileInfoIfDenied(c, c.Params.ChannelId, bookmarks)
+	bookmarks = stripBookmarkFileInfoIfDenied(c, channel, bookmarks)
 	clearRemovedBookmarkStoredFields(bookmarks)
 
 	if err := json.NewEncoder(w).Encode(bookmarks); err != nil {

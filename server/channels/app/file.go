@@ -1607,6 +1607,9 @@ func (a *App) buildFileDownloadSubject(rctx request.CTX, userID string) (*model.
 	var subject *model.Subject
 	var appErr *model.AppError
 	if rctx.Session().UserId == userID {
+		if ctxSubject := rctx.Subject(); ctxSubject != nil && ctxSubject.ID == userID {
+			return ctxSubject, nil
+		}
 		subject, appErr = a.BuildAccessControlSubjectForSession(rctx, "")
 	} else {
 		user, err := a.GetUser(rctx, userID)

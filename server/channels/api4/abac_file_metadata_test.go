@@ -32,6 +32,16 @@ import (
 func setFileDownloadPolicy(t *testing.T, th *TestHelper, allowed bool) *eMocks.AccessControlServiceInterface {
 	t.Helper()
 
+	prevLicense := th.App.Srv().License()
+	th.App.Srv().SetLicense(model.NewTestLicenseSKU(model.LicenseShortSkuEnterpriseAdvanced))
+	t.Cleanup(func() {
+		if prevLicense != nil {
+			th.App.Srv().SetLicense(prevLicense)
+		} else {
+			_ = th.App.Srv().RemoveLicense()
+		}
+	})
+
 	th.App.UpdateConfig(func(cfg *model.Config) {
 		*cfg.AccessControlSettings.EnableAttributeBasedAccessControl = true
 	})

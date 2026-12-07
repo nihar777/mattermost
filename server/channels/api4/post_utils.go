@@ -4,6 +4,7 @@
 package api4
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/mattermost/mattermost/server/public/model"
@@ -105,13 +106,31 @@ func checkUploadFilePermissionForNewFiles(c *Context, newFileIds []string, origi
 // the upload_file_attachment permission policy for the channel. Every path that
 // uploads a file or attaches one to content in a channel must run it.
 func checkUploadFileAttachmentPermission(c *Context, where string, channelID string) {
-	if ok, _ := c.App.SessionHasPermissionToChannel(c.AppContext, *c.AppContext.Session(), channelID, model.PermissionUploadFile); !ok {
+	decision, err := c.App.AccessEvaluation(c.AppContext, model.AccessRequest{
+		Resource: model.Resource{
+			Type: model.AccessControlPolicyTypeChannel,
+			ID:   channelID,
+		},
+		Action: model.PermissionUploadFile.Id,
+	})
+	if err != nil {
+		if appErr, ok := errors.AsType[*model.AppError](err); ok {
+			if appErr.Id == "app.access_control.invalid_resource.app_error" || appErr.StatusCode == http.StatusNotFound {
+				c.SetPermissionError(model.PermissionUploadFile)
+				return
+			}
+			c.Err = appErr
+			return
+		}
+		c.Err = model.NewAppError(where, "app.access_control.evaluation_error", nil, "", http.StatusInternalServerError).Wrap(err)
+		return
+	}
+	if !decision.Decision {
 		c.SetPermissionError(model.PermissionUploadFile)
 		return
 	}
-
-	if !c.App.HasPermissionToChannelAction(c.AppContext, c.AppContext.Session().UserId, c.AppContext.Session().Roles, channelID, model.AccessControlPolicyActionUploadFileAttachment) {
-		c.Err = model.NewAppError(where, "api.file.upload_file.abac_denied.app_error", nil, "", http.StatusForbidden)
+	if !c.App.EnforceChannelWriteAccessByID(c.AppContext, c.AppContext.Session().UserId, channelID) {
+		c.SetPermissionError(model.PermissionUploadFile)
 	}
 }
 

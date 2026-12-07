@@ -573,6 +573,15 @@ func (a *App) AccessEvaluation(rctx request.CTX, req model.AccessRequest) (model
 	}
 
 	req.Subject = ctxSubject.WithResourceScope(req.Subject.ResourceScopedRoles())
+	if req.Resource.Type == model.AccessControlPolicyTypeChannel && req.Resource.ID != "" && req.Subject.RoleForScope(model.AccessControlSubjectScopeChannel) == "" {
+		channelRole, err := a.GetSubjectChannelRole(rctx, rctx.Session().UserId, req.Resource.ID)
+		if err != nil {
+			return model.NewErrorAccessDecision(err).WithMembership(rbac), err
+		}
+		if channelRole != "" {
+			req.Subject.SetScopedRole(model.AccessControlSubjectScopeChannel, channelRole)
+		}
+	}
 	req.Action = entry.Name
 
 	abac, appErr := a.Srv().Channels().AccessControl.AccessEvaluation(rctx, req)
@@ -1130,24 +1139,45 @@ func (a *App) HasPermissionToChannelAction(rctx request.CTX, userID string, role
 		return true
 	}
 
-	var subject *model.Subject
-	var appErr *model.AppError
-	if rctx.Session().UserId == userID {
-		subject, appErr = a.BuildAccessControlSubjectForSession(rctx, channelID)
+	var subject model.Subject
+	if ctxSubject := rctx.Subject(); ctxSubject != nil && rctx.Session().UserId == userID && ctxSubject.ID == userID {
+		subject = ctxSubject.WithResourceScope(nil)
+		if channelID != "" {
+			channelRole, err := a.GetSubjectChannelRole(rctx, userID, channelID)
+			if err != nil {
+				rctx.Logger().Info("Failed to get channel role for ABAC channel action evaluation",
+					mlog.String("user_id", userID),
+					mlog.String("channel_id", channelID),
+					mlog.String("action", action),
+					mlog.Err(err),
+				)
+				return false
+			}
+			if channelRole != "" {
+				subject.SetScopedRole(model.AccessControlSubjectScopeChannel, channelRole)
+			}
+		}
 	} else {
-		subject, appErr = a.BuildAccessControlSubject(rctx, userID, roles, channelID)
-	}
-	if appErr != nil {
-		rctx.Logger().Info("Failed to build ABAC subject for channel action evaluation",
-			mlog.String("user_id", userID),
-			mlog.String("action", action),
-			mlog.Err(appErr),
-		)
-		return false
+		var built *model.Subject
+		var appErr *model.AppError
+		if rctx.Session().UserId == userID {
+			built, appErr = a.BuildAccessControlSubjectForSession(rctx, channelID)
+		} else {
+			built, appErr = a.BuildAccessControlSubject(rctx, userID, roles, channelID)
+		}
+		if appErr != nil {
+			rctx.Logger().Info("Failed to build ABAC subject for channel action evaluation",
+				mlog.String("user_id", userID),
+				mlog.String("action", action),
+				mlog.Err(appErr),
+			)
+			return false
+		}
+		subject = *built
 	}
 
 	decision, evalErr := acs.AccessEvaluation(rctx, model.AccessRequest{
-		Subject: *subject,
+		Subject: subject,
 		Resource: model.Resource{
 			Type: model.AccessControlPolicyTypeChannel,
 			ID:   channelID,

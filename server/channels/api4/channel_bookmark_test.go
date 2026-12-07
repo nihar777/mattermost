@@ -1823,7 +1823,7 @@ func TestListChannelBookmarksForChannelFileInfoABAC(t *testing.T) {
 		cfg.AccessControlSettings.EnableAttributeBasedAccessControl = model.NewPointer(true)
 	}).InitBasic(t)
 
-	th.App.Srv().SetLicense(model.NewTestLicense())
+	th.App.Srv().SetLicense(model.NewTestLicenseSKU(model.LicenseShortSkuEnterpriseAdvanced))
 	th.Context.Session().UserId = th.BasicUser.Id
 
 	mockDownloadDecision := func(t *testing.T, allowed bool) {
@@ -1947,7 +1947,7 @@ func TestChannelBookmarkWriteEndpointsFileInfoABAC(t *testing.T) {
 		cfg.AccessControlSettings.EnableAttributeBasedAccessControl = model.NewPointer(true)
 	}).InitBasic(t)
 
-	th.App.Srv().SetLicense(model.NewTestLicense())
+	th.App.Srv().SetLicense(model.NewTestLicenseSKU(model.LicenseShortSkuEnterpriseAdvanced))
 	th.Context.Session().UserId = th.BasicUser.Id
 
 	mockDownloadDecision := func(t *testing.T, allowed bool) {

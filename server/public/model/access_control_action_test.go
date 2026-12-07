@@ -25,6 +25,22 @@ func TestAccessControlActions(t *testing.T) {
 			seenPermissions[permID] = entry.Name
 		}
 	}
+
+	uploadEntry, ok := ActionForPermission(PermissionUploadFile.Id)
+	require.True(t, ok)
+	require.Equal(t, AccessControlPolicyActionUploadFileAttachment, uploadEntry.Name)
+	require.Equal(t, AccessControlPolicyTypeChannel, uploadEntry.ResourceType)
+	require.False(t, uploadEntry.Grantable)
+	require.False(t, uploadEntry.Admin)
+
+	for _, permID := range []string{PermissionReadChannelContent.Id, PermissionReadPublicChannel.Id} {
+		downloadEntry, found := ActionForPermission(permID)
+		require.True(t, found)
+		require.Equal(t, AccessControlPolicyActionDownloadFileAttachment, downloadEntry.Name)
+		require.Equal(t, AccessControlPolicyTypeChannel, downloadEntry.ResourceType)
+		require.False(t, downloadEntry.Grantable)
+		require.False(t, downloadEntry.Admin)
+	}
 }
 
 func TestActionEntryIsValid(t *testing.T) {

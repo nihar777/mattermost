@@ -34,6 +34,7 @@ import (
 
 	"github.com/mattermost/mattermost/server/public/model"
 	"github.com/mattermost/mattermost/server/public/plugin/plugintest/mock"
+	"github.com/mattermost/mattermost/server/public/shared/request"
 	"github.com/mattermost/mattermost/server/v8/channels/app"
 	"github.com/mattermost/mattermost/server/v8/channels/store"
 	"github.com/mattermost/mattermost/server/v8/channels/utils/fileutils"
@@ -2835,7 +2836,7 @@ func TestHeadRequestsFileEndpoints(t *testing.T) {
 	})
 }
 
-const uploadFileAttachmentDeniedErrorID = "api.file.upload_file.abac_denied.app_error"
+const uploadFileAttachmentDeniedErrorID = "api.context.permissions.app_error"
 
 // setupUploadFileAttachmentABAC returns a test helper with permission policies
 // enabled, for tests that install mockUploadFileAttachmentPolicy.
@@ -2846,6 +2847,8 @@ func setupUploadFileAttachmentABAC(t *testing.T) *TestHelper {
 		cfg.FeatureFlags.PermissionPolicies = true
 		cfg.AccessControlSettings.EnableAttributeBasedAccessControl = model.NewPointer(true)
 	}).InitBasic(t)
+
+	th.App.Srv().SetLicense(model.NewTestLicenseSKU(model.LicenseShortSkuEnterpriseAdvanced))
 
 	if *th.App.Config().FileSettings.DriverName == "" {
 		t.Skip("skipping because no file driver is enabled")
@@ -2951,5 +2954,254 @@ func TestUploadFileABACEnforcement(t *testing.T) {
 		fileResp, _, err := th.Client.UploadFile(context.Background(), sent, th.BasicChannel.Id, "test.png")
 		require.NoError(t, err)
 		require.Len(t, fileResp.FileInfos, 1)
+	})
+}
+
+func TestFileUploadAndDownloadAccessEvaluation(t *testing.T) {
+	th := setupUploadFileAttachmentABAC(t)
+	th.App.UpdateConfig(func(cfg *model.Config) {
+		*cfg.FileSettings.EnablePublicLink = true
+	})
+
+	sent, err := testutils.ReadTestFile("test.png")
+	require.NoError(t, err)
+
+	seedFileResp, _, err := th.Client.UploadFile(context.Background(), sent, th.BasicChannel.Id, "test.png")
+	require.NoError(t, err)
+	require.Len(t, seedFileResp.FileInfos, 1)
+	seedFile := seedFileResp.FileInfos[0]
+	seedPost := th.CreatePostInChannelWithFiles(t, th.BasicChannel, seedFile)
+
+	privateChannel := th.CreatePrivateChannel(t)
+	privateFileResp, _, err := th.Client.UploadFile(context.Background(), sent, privateChannel.Id, "test.png")
+	require.NoError(t, err)
+	privateFile := privateFileResp.FileInfos[0]
+	_ = th.CreatePostInChannelWithFiles(t, privateChannel, privateFile)
+
+	nonMemberClient := th.CreateClient()
+	th.LoginBasic2WithClient(t, nonMemberClient)
+
+	installMock := func(t *testing.T, fn func(req model.AccessRequest) (model.AccessDecision, *model.AppError)) *mocks.AccessControlServiceInterface {
+		t.Helper()
+		mockACS := &mocks.AccessControlServiceInterface{}
+		original := th.App.Srv().Channels().AccessControl
+		th.App.Srv().Channels().AccessControl = mockACS
+		t.Cleanup(func() { th.App.Srv().Channels().AccessControl = original })
+
+		mockACS.On("AccessEvaluation", mock.Anything, mock.Anything).Return(
+			func(_ request.CTX, req model.AccessRequest) (model.AccessDecision, *model.AppError) {
+				return fn(req)
+			},
+		).Maybe()
+		mockACS.On("GetPolicy", mock.Anything, mock.AnythingOfType("string")).
+			Return(nil, (*model.AppError)(nil)).Maybe()
+		mockACS.On("DeletePolicy", mock.Anything, mock.AnythingOfType("string")).
+			Return((*model.AppError)(nil)).Maybe()
+		return mockACS
+	}
+
+	t.Run("upload RBAC deny short-circuits before ABAC", func(t *testing.T) {
+		mockACS := installMock(t, func(req model.AccessRequest) (model.AccessDecision, *model.AppError) {
+			return model.AccessDecision{Decision: true}, nil
+		})
+
+		_, resp, uploadErr := nonMemberClient.UploadFile(context.Background(), sent, privateChannel.Id, "test.png")
+		require.Error(t, uploadErr)
+		CheckForbiddenStatus(t, resp)
+		CheckErrorID(t, uploadErr, "api.context.permissions.app_error")
+		mockACS.AssertNotCalled(t, "AccessEvaluation", mock.Anything, mock.Anything)
+	})
+
+	t.Run("upload passes channel resource and channel role to AccessEvaluation and honors no_policy", func(t *testing.T) {
+		var captured model.AccessRequest
+		installMock(t, func(req model.AccessRequest) (model.AccessDecision, *model.AppError) {
+			if req.Action == model.AccessControlPolicyActionUploadFileAttachment {
+				captured = req
+				return model.NewNoPolicyAccessDecision(), nil
+			}
+			return model.AccessDecision{Decision: true}, nil
+		})
+
+		fileResp, _, uploadErr := th.Client.UploadFile(context.Background(), sent, th.BasicChannel.Id, "test.png")
+		require.NoError(t, uploadErr)
+		require.Len(t, fileResp.FileInfos, 1)
+		require.Equal(t, model.AccessControlPolicyActionUploadFileAttachment, captured.Action)
+		require.Equal(t, model.AccessControlPolicyTypeChannel, captured.Resource.Type)
+		require.Equal(t, th.BasicChannel.Id, captured.Resource.ID)
+		require.Equal(t, th.BasicUser.Id, captured.Subject.ID)
+		require.Equal(t, model.ChannelUserRoleId, captured.Subject.RoleForScope(model.AccessControlSubjectScopeChannel))
+	})
+
+	t.Run("upload PDP internal error fails closed with 500", func(t *testing.T) {
+		installMock(t, func(req model.AccessRequest) (model.AccessDecision, *model.AppError) {
+			if req.Action == model.AccessControlPolicyActionUploadFileAttachment {
+				pdpErr := model.NewAppError("AccessEvaluation", "app.access_control.pdp_failure.app_error", nil, "", http.StatusInternalServerError)
+				return model.NewErrorAccessDecision(pdpErr), pdpErr
+			}
+			return model.AccessDecision{Decision: true}, nil
+		})
+
+		_, resp, uploadErr := th.Client.UploadFile(context.Background(), sent, th.BasicChannel.Id, "test.png")
+		require.Error(t, uploadErr)
+		CheckInternalErrorStatus(t, resp)
+	})
+
+	t.Run("upload denies when ABAC is inactive and a core upload policy is stored", func(t *testing.T) {
+		disableABACForTest(t, th)
+		storedPolicy := &model.AccessControlPolicy{
+			ID:      model.NewId(),
+			Name:    "stored-upload-policy",
+			Type:    model.AccessControlPolicyTypePermission,
+			Active:  true,
+			Version: model.AccessControlPolicyVersionV0_3,
+			Roles:   []string{model.SystemUserRoleId},
+			Rules: []model.AccessControlPolicyRule{
+				{Actions: []string{model.AccessControlPolicyActionUploadFileAttachment}, Expression: "true"},
+			},
+		}
+		_, saveErr := th.App.Srv().Store().AccessControlPolicy().Save(th.Context, storedPolicy)
+		require.NoError(t, saveErr)
+		t.Cleanup(func() { _ = th.App.Srv().Store().AccessControlPolicy().Delete(th.Context, storedPolicy.ID) })
+
+		_, resp, uploadErr := th.Client.UploadFile(context.Background(), sent, th.BasicChannel.Id, "test.png")
+		require.Error(t, uploadErr)
+		CheckForbiddenStatus(t, resp)
+	})
+
+	t.Run("download RBAC deny short-circuits before ABAC", func(t *testing.T) {
+		mockACS := installMock(t, func(req model.AccessRequest) (model.AccessDecision, *model.AppError) {
+			return model.AccessDecision{Decision: true}, nil
+		})
+
+		_, resp, dlErr := nonMemberClient.GetFile(context.Background(), privateFile.Id)
+		require.Error(t, dlErr)
+		CheckForbiddenStatus(t, resp)
+		mockACS.AssertNotCalled(t, "AccessEvaluation", mock.Anything, mock.Anything)
+	})
+
+	t.Run("download allows no_policy and denies policy denial across direct file endpoints", func(t *testing.T) {
+		var captured model.AccessRequest
+		installMock(t, func(req model.AccessRequest) (model.AccessDecision, *model.AppError) {
+			if req.Action == model.AccessControlPolicyActionDownloadFileAttachment {
+				captured = req
+				return model.NewNoPolicyAccessDecision(), nil
+			}
+			return model.AccessDecision{Decision: true}, nil
+		})
+
+		data, resp, dlErr := th.Client.GetFile(context.Background(), seedFile.Id)
+		require.NoError(t, dlErr)
+		CheckOKStatus(t, resp)
+		require.NotEmpty(t, data)
+		require.Equal(t, model.AccessControlPolicyActionDownloadFileAttachment, captured.Action)
+		require.Equal(t, model.AccessControlPolicyTypeChannel, captured.Resource.Type)
+		require.Equal(t, th.BasicChannel.Id, captured.Resource.ID)
+		require.Equal(t, model.ChannelUserRoleId, captured.Subject.RoleForScope(model.AccessControlSubjectScopeChannel))
+
+		installMock(t, func(req model.AccessRequest) (model.AccessDecision, *model.AppError) {
+			if req.Action == model.AccessControlPolicyActionDownloadFileAttachment {
+				return model.AccessDecision{Decision: false}, nil
+			}
+			return model.AccessDecision{Decision: true}, nil
+		})
+
+		_, resp, dlErr = th.Client.GetFile(context.Background(), seedFile.Id)
+		require.Error(t, dlErr)
+		CheckForbiddenStatus(t, resp)
+
+		_, resp, dlErr = th.Client.GetFileInfo(context.Background(), seedFile.Id)
+		require.Error(t, dlErr)
+		CheckForbiddenStatus(t, resp)
+
+		_, resp, dlErr = th.Client.GetFileThumbnail(context.Background(), seedFile.Id)
+		require.Error(t, dlErr)
+		CheckForbiddenStatus(t, resp)
+
+		_, resp, dlErr = th.Client.GetFilePreview(context.Background(), seedFile.Id)
+		require.Error(t, dlErr)
+		CheckForbiddenStatus(t, resp)
+
+		_, resp, dlErr = th.Client.GetFileLink(context.Background(), seedFile.Id)
+		require.Error(t, dlErr)
+		CheckForbiddenStatus(t, resp)
+
+		_, resp, dlErr = th.Client.GetFileInfosForPost(context.Background(), seedPost.Id, "")
+		require.Error(t, dlErr)
+		CheckForbiddenStatus(t, resp)
+	})
+
+	t.Run("download on open channel by non-member evaluates download_file_attachment via PermissionReadPublicChannel", func(t *testing.T) {
+		openChannel := th.CreatePublicChannel(t)
+		openFileResp, _, upErr := th.Client.UploadFile(context.Background(), sent, openChannel.Id, "test.png")
+		require.NoError(t, upErr)
+		openFile := openFileResp.FileInfos[0]
+		_ = th.CreatePostInChannelWithFiles(t, openChannel, openFile)
+
+		installMock(t, func(req model.AccessRequest) (model.AccessDecision, *model.AppError) {
+			if req.Action == model.AccessControlPolicyActionDownloadFileAttachment {
+				return model.AccessDecision{Decision: true}, nil
+			}
+			return model.AccessDecision{Decision: true}, nil
+		})
+
+		data, resp, dlErr := nonMemberClient.GetFile(context.Background(), openFile.Id)
+		require.NoError(t, dlErr)
+		CheckOKStatus(t, resp)
+		require.NotEmpty(t, data)
+
+		installMock(t, func(req model.AccessRequest) (model.AccessDecision, *model.AppError) {
+			if req.Action == model.AccessControlPolicyActionDownloadFileAttachment {
+				return model.AccessDecision{Decision: false}, nil
+			}
+			return model.AccessDecision{Decision: true}, nil
+		})
+
+		_, resp, dlErr = nonMemberClient.GetFile(context.Background(), openFile.Id)
+		require.Error(t, dlErr)
+		CheckForbiddenStatus(t, resp)
+	})
+
+	t.Run("download PDP internal error fails closed with 500", func(t *testing.T) {
+		installMock(t, func(req model.AccessRequest) (model.AccessDecision, *model.AppError) {
+			if req.Action == model.AccessControlPolicyActionDownloadFileAttachment {
+				pdpErr := model.NewAppError("AccessEvaluation", "app.access_control.pdp_failure.app_error", nil, "", http.StatusInternalServerError)
+				return model.NewErrorAccessDecision(pdpErr), pdpErr
+			}
+			return model.AccessDecision{Decision: true}, nil
+		})
+
+		_, resp, dlErr := th.Client.GetFile(context.Background(), seedFile.Id)
+		require.Error(t, dlErr)
+		CheckInternalErrorStatus(t, resp)
+
+		_, resp, dlErr = th.Client.GetFileInfo(context.Background(), seedFile.Id)
+		require.Error(t, dlErr)
+		CheckInternalErrorStatus(t, resp)
+
+		_, resp, dlErr = th.Client.GetFileInfosForPost(context.Background(), seedPost.Id, "")
+		require.Error(t, dlErr)
+		CheckInternalErrorStatus(t, resp)
+	})
+
+	t.Run("download denies when ABAC is inactive and a core download policy is stored", func(t *testing.T) {
+		disableABACForTest(t, th)
+		storedPolicy := &model.AccessControlPolicy{
+			ID:      model.NewId(),
+			Name:    "stored-download-policy",
+			Type:    model.AccessControlPolicyTypePermission,
+			Active:  true,
+			Version: model.AccessControlPolicyVersionV0_3,
+			Roles:   []string{model.SystemUserRoleId},
+			Rules: []model.AccessControlPolicyRule{
+				{Actions: []string{model.AccessControlPolicyActionDownloadFileAttachment}, Expression: "true"},
+			},
+		}
+		_, saveErr := th.App.Srv().Store().AccessControlPolicy().Save(th.Context, storedPolicy)
+		require.NoError(t, saveErr)
+		t.Cleanup(func() { _ = th.App.Srv().Store().AccessControlPolicy().Delete(th.Context, storedPolicy.ID) })
+
+		_, resp, dlErr := th.Client.GetFile(context.Background(), seedFile.Id)
+		require.Error(t, dlErr)
+		CheckForbiddenStatus(t, resp)
 	})
 }

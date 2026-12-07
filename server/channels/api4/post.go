@@ -1701,30 +1701,28 @@ func getFileInfosForPost(c *Context, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ok, isMember := c.App.SessionHasPermissionToReadPost(c.AppContext, *c.AppContext.Session(), c.Params.PostId)
-	if !ok {
-		c.SetPermissionError(model.PermissionReadChannelContent)
-		return
+	var isMember bool
+	channel, err := c.App.Srv().Store().Channel().GetForPost(c.Params.PostId)
+	if err != nil {
+		if c.App.ChannelAccessEnforcementActive() || !c.App.SessionHasPermissionTo(*c.AppContext.Session(), model.PermissionReadChannelContent) {
+			c.SetPermissionError(model.PermissionReadChannelContent)
+			return
+		}
+	} else {
+		if !requireChannelReadAccess(c, channel) {
+			return
+		}
+		var ok bool
+		isMember, ok = checkDownloadFileAttachmentPermission(c, "getFileInfosForPost", channel, false)
+		if !ok {
+			return
+		}
 	}
 
 	includeDeleted, _ := strconv.ParseBool(r.URL.Query().Get("include_deleted"))
 	if includeDeleted && !c.App.SessionHasPermissionTo(*c.AppContext.Session(), model.PermissionManageSystem) {
 		c.SetPermissionError(model.PermissionManageSystem)
 		return
-	}
-
-	// Block file metadata (including mini_preview) for users denied download access.
-	// Skipped when the PermissionPolicies feature flag is off to avoid an unnecessary DB fetch.
-	if c.App.Config().FeatureFlags.PermissionPolicies {
-		filePost, filePostErr := c.App.GetSinglePost(c.AppContext, c.Params.PostId, includeDeleted)
-		if filePostErr != nil {
-			c.Err = filePostErr
-			return
-		}
-		if !c.App.HasPermissionToChannelAction(c.AppContext, c.AppContext.Session().UserId, c.AppContext.Session().Roles, filePost.ChannelId, model.AccessControlPolicyActionDownloadFileAttachment) {
-			c.Err = model.NewAppError("getFileInfosForPost", "api.file.get_file.abac_denied.app_error", nil, "", http.StatusForbidden)
-			return
-		}
 	}
 
 	infos, appErr := c.App.GetFileInfosForPostWithMigration(c.AppContext, c.Params.PostId, includeDeleted)
